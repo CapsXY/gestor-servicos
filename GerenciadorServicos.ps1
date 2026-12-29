@@ -48,6 +48,7 @@ function Get-ExePath([string]$pathName) {
 # Retorna @(Categoria, Importância, Sugestão). A ordem importa: regras específicas antes das genéricas.
 $KeepAuto = 'Manter Automático'
 function Get-Hint([string]$text, [string]$scMode) {
+    # \b e (?![a-z]) evitam casar no meio de outra palavra (ex.: "Technologies", "Original", "Epicor")
     switch -Regex ($text) {
         # --- Importantes: estão Automáticos e devem continuar assim
         'Claude|Cowork'                              { return @('Claude', 'Importante', $KeepAuto) }
@@ -56,9 +57,9 @@ function Get-Hint([string]$text, [string]$scMode) {
         'OnScreen'                                   { return @('Monitor LG', 'Importante', $KeepAuto) }
         'TeamViewer|AnyDesk|StarDesk|RustDesk'       { return @('Acesso remoto', 'Importante', $KeepAuto) }
         'DellConnectedServiceDelivery'               { return @('Dell', 'Opcional', 'Manual') }
-        'Dell|SupportAssist'                         { return @('Dell (drivers/BIOS)', 'Importante', $KeepAuto) }
+        '\bDell|SupportAssist'                       { return @('Dell (drivers/BIOS)', 'Importante', $KeepAuto) }
         'GamingServices|GameInput'                   { return @('Xbox / Game Pass', 'Importante', $KeepAuto) }
-        'WSL'                                        { return @('Dev (WSL)', 'Importante', $KeepAuto) }
+        '\bWSL'                                      { return @('Dev (WSL)', 'Importante', $KeepAuto) }
         'Opdg|Data Gateway Updater'                  { return @('Power BI Gateway', 'Importante', $KeepAuto) }
         # --- Opcionais: ficam em Manual e o próprio app inicia quando precisa
         'PBIEgw|EnterpriseGateway'                   { return @('Power BI Gateway', 'Opcional', 'Manual (Auto se usar atualização agendada)') }
@@ -66,12 +67,12 @@ function Get-Hint([string]$text, [string]$scMode) {
         'Parsec'                                     { return @('Acesso remoto (Parsec)', 'Opcional', 'Manual') }
         'XboxService'                                { return @('Xbox (controle)', 'Opcional', 'Manual') }
         'ClickToRun'                                 { return @('Office', 'Opcional', 'Manual') }
-        'Steam|Battle\.net|battlenet|Galaxy|GOG|Epic|Rockstar|Ubisoft|Upc|EasyAntiCheat|BattlEye|EA app|Origin'
+        '\bSteam|Battle\.net|battlenet|GalaxyClient|GalaxyCommunication|\bGOG\b|(?-i:\bEpic(?![a-z]))|Rockstar|Ubisoft|\bUpc\b|EasyAntiCheat|BattlEye|\bEA app|(?-i:\bOrigin(?![a-z]))'
                                                      { return @('Launcher de jogos', 'Opcional', 'Manual') }
         'Discord'                                    { return @('Discord', 'Opcional', 'Manual') }
         'OneDrive|FileSyncHelper'                    { return @('OneDrive', 'Opcional', 'Manual') }
         'ElevationService'                           { return @('Navegador', 'Opcional', 'Manual') }
-        'LGHUB|Logi|Logitech|OptionsPlus'            { return @('Logitech (atualizador)', 'Opcional', 'Manual') }
+        'LGHUB|(?-i:\b[Ll]ogi(?![a-z]))|Logitech|OptionsPlus' { return @('Logitech (atualizador)', 'Opcional', 'Manual') }
         'edgeupdate|GoogleUpdater|gupdate|Update|Updater' { return @('Atualizador', 'Opcional', 'Manual') }
         'WMPNetworkSvc'                              { return @('Windows Media Player', 'Dispensável', 'Desabilitar se não usa') }
     }
@@ -149,7 +150,10 @@ function Update-Backup($services) {
     }
     $changed = $false
     foreach ($s in $services) {
-        if (-not $bk.ContainsKey($s.Nome)) { $bk[$s.Nome] = $s.ScMode; $changed = $true }
+        if (-not $bk.ContainsKey($s.Nome)) {
+            $bk[$s.Nome] = [pscustomobject]@{ Inicio = $s.ScMode; EmExecucao = ($s.Estado -eq 'Em execução') }
+            $changed = $true
+        }
     }
     if ($changed) {
         New-Item -ItemType Directory -Force $DataDir | Out-Null
@@ -192,6 +196,21 @@ function Stop-ManagedService([string]$name) {
 function Set-StartMode([string]$name, [string]$scMode) {
     $out = & sc.exe config $name start= $scMode 2>&1
     if ($LASTEXITCODE -ne 0) { throw (($out | Out-String).Trim() -replace '\s+', ' ') }
+}
+
+function Restore-Original($s) {
+    if (-not $script:Backup.ContainsKey($s.Name)) { throw 'sem registro do estado original' }
+    $orig = $script:Backup[$s.Name]
+    if ($orig -is [string]) {
+        # Backup antigo só guardava a inicialização: supõe que os automáticos estavam em execução
+        $orig = [pscustomobject]@{ Inicio = $orig; EmExecucao = ($orig -in 'auto', 'delayed-auto') }
+    }
+    Set-StartMode $s.Name $orig.Inicio
+    # Só religa o que estava em execução; não para o que hoje está rodando
+    if ($orig.EmExecucao -and $orig.Inicio -ne 'disabled' -and $s.State -eq 'Stopped') {
+        try { Start-Service -Name $s.Name -ErrorAction Stop }
+        catch { throw "inicialização restaurada, mas o serviço não iniciou: $($_.Exception.Message)" }
+    }
 }
 
 # ------------------------------------------------------------------ modo console
@@ -320,7 +339,7 @@ $tip.SetToolTip($btnStop,    'Para o serviço agora (volta no próximo boot se e
 $tip.SetToolTip($btnDisable, 'Para o serviço e impede que ele inicie.')
 $tip.SetToolTip($btnManual,  'Não inicia com o Windows, mas pode ser iniciado por um app quando necessário.')
 $tip.SetToolTip($btnAuto,    'Inicia junto com o Windows.')
-$tip.SetToolTip($btnRestore, 'Volta a inicialização ao estado da primeira vez que este programa foi aberto.')
+$tip.SetToolTip($btnRestore, 'Volta a inicialização ao estado da primeira vez que este programa viu o serviço e o inicia, se estava em execução.')
 
 # ------------------------------------------------------------------ lógica da interface
 function Update-Filter {
@@ -421,11 +440,8 @@ $btnAuto.Add_Click({
     Invoke-OnSelected 'Automático' { param($s) Set-StartMode $s.Name 'auto' }
 })
 $btnRestore.Add_Click({
-    Invoke-OnSelected 'Restaurar' {
-        param($s)
-        if (-not $script:Backup.ContainsKey($s.Name)) { throw 'sem registro do estado original' }
-        Set-StartMode $s.Name $script:Backup[$s.Name]
-    } 'Restaurar a inicialização original destes serviços?'
+    Invoke-OnSelected 'Restaurar' { param($s) Restore-Original $s } `
+        'Restaurar a inicialização original destes serviços e iniciar os que estavam em execução?'
 })
 $btnRefresh.Add_Click({ Update-Grid })
 $btnFolder.Add_Click({
@@ -434,8 +450,7 @@ $btnFolder.Add_Click({
 })
 $txtFilter.Add_TextChanged({ Update-Filter })
 $chkRunning.Add_CheckedChanged({ Update-Filter })
-$grid.Add_KeyDown({ param($sender, $e) if ($e.KeyCode -eq 'F5') { Update-Grid } })
-$form.KeyPreview = $true
+$form.KeyPreview = $true   # a janela recebe o F5 mesmo com o foco na lista
 $form.Add_KeyDown({ param($sender, $e) if ($e.KeyCode -eq 'F5') { Update-Grid } })
 
 $form.Add_Shown({
