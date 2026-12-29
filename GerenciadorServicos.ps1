@@ -87,6 +87,13 @@ function Write-Log([string]$msg) {
     } catch { }
 }
 
+function Test-Protected($s) {
+    # $s: instância de Win32_Service
+    $exe = Get-ExePath $s.PathName
+    return ($exe.ToLower().StartsWith($WinDir) -or $ProtectedNames -contains $s.Name -or
+        "$($s.Name) $($s.DisplayName) $exe" -match $ProtectedPattern)
+}
+
 function Get-ManagedServices {
     $mem = @{}
     Get-Process | ForEach-Object { $mem[[int]$_.Id] = $_.WorkingSet64 }
@@ -94,9 +101,7 @@ function Get-ManagedServices {
     foreach ($s in Get-CimInstance Win32_Service) {
         $exe = Get-ExePath $s.PathName
         if (-not $exe) { continue }
-        if ($exe.ToLower().StartsWith($WinDir)) { continue }          # serviço do Windows
-        if ($ProtectedNames -contains $s.Name) { continue }
-        if ("$($s.Name) $($s.DisplayName) $exe" -match $ProtectedPattern) { continue }
+        if (Test-Protected $s) { continue }
 
         $scMode = switch ($s.StartMode) {
             'Auto'     { if ($s.DelayedAutoStart) { 'delayed-auto' } else { 'auto' } }
@@ -157,12 +162,31 @@ function Assert-Allowed([string]$name) {
     # Checagem dupla: mesmo que algo escape da lista, nunca mexe em serviço protegido
     $s = Get-CimInstance Win32_Service -Filter "Name='$($name -replace "'", "''")'"
     if (-not $s) { throw 'serviço não encontrado' }
-    $exe = Get-ExePath $s.PathName
-    if ($exe.ToLower().StartsWith($WinDir) -or $ProtectedNames -contains $s.Name -or
-        "$($s.Name) $($s.DisplayName) $exe" -match $ProtectedPattern) {
-        throw 'serviço protegido (Windows/Kaspersky) - operação bloqueada'
-    }
+    if (Test-Protected $s) { throw 'serviço protegido (Windows/Kaspersky) - operação bloqueada' }
     return $s
+}
+
+function Stop-ManagedService([string]$name) {
+    # -Force para também os dependentes (diretos e indiretos): bloqueia se algum ativo for protegido
+    $blocked = @()
+    $seen = @{ $name = $true }
+    $queue = New-Object System.Collections.Queue
+    $queue.Enqueue($name)
+    while ($queue.Count -gt 0) {
+        foreach ($d in (Get-Service -Name $queue.Dequeue() -ErrorAction Stop).DependentServices) {
+            if ($seen.ContainsKey($d.Name)) { continue }
+            $seen[$d.Name] = $true
+            $queue.Enqueue($d.Name)
+            if ($d.Status -eq 'Stopped') { continue }
+            $dep = Get-CimInstance Win32_Service -Filter "Name='$($d.Name -replace "'", "''")'"
+            # Se não der para identificar o dependente, bloqueia por segurança
+            if (-not $dep -or (Test-Protected $dep)) { $blocked += $d.Name }
+        }
+    }
+    if ($blocked) {
+        throw "parar este serviço também pararia serviço(s) protegido(s): $($blocked -join ', ') - operação bloqueada"
+    }
+    Stop-Service -Name $name -Force -ErrorAction Stop
 }
 
 function Set-StartMode([string]$name, [string]$scMode) {
@@ -381,12 +405,12 @@ $btnStart.Add_Click({
     }
 })
 $btnStop.Add_Click({
-    Invoke-OnSelected 'Parar' { param($s) Stop-Service -Name $s.Name -Force -ErrorAction Stop }
+    Invoke-OnSelected 'Parar' { param($s) Stop-ManagedService $s.Name }
 })
 $btnDisable.Add_Click({
     Invoke-OnSelected 'Desabilitar' {
         param($s)
-        if ($s.State -eq 'Running') { Stop-Service -Name $s.Name -Force -ErrorAction Stop }
+        if ($s.State -eq 'Running') { Stop-ManagedService $s.Name }
         Set-StartMode $s.Name 'disabled'
     } 'Parar e desabilitar estes serviços? (dá para desfazer com "Restaurar original")'
 })
