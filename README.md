@@ -46,7 +46,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\GerenciadorServicos.ps1 -L
 - **Serviços dependentes:** parar um serviço também para os que dependem dele. Se algum deles for protegido, a ação é bloqueada.
 - **Backup:** o estado de cada serviço é guardado na primeira vez que a janela o lista.
 
-"Restaurar original" vale só para os serviços selecionados e nunca para um serviço que está rodando. Se parar um serviço derrubou outros, selecione-os também ao restaurar.
+"Restaurar original" age só nos serviços selecionados. Se um deles estiver rodando, continua rodando: só a inicialização muda. Se parar um serviço derrubou outros, selecione-os também ao restaurar.
 
 ## Onde ficam os dados
 
